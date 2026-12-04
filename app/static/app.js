@@ -191,6 +191,9 @@ function renderTiles(containerId, defs, latest) {
       if (latest.status === "legionella") {
         sub = "Legionella protection (grid)";
         subClass = "sub warning";
+      } else if (latest.status === "car") {
+        sub = "Held off (car charging)";
+        subClass = "sub warning";
       } else if (latest.status === "battery") {
         sub = "Battery has priority";
       } else if (latest.status === "capped") {
@@ -488,7 +491,7 @@ function renderWallbox(wb, tariff, meter) {
 // "good"/green accent).
 const GOOD_STATUSES = new Set(["increasing", "max", "balanced"]);
 // Status codes that need attention (shown with the "warning"/amber accent).
-const WARNING_STATUSES = new Set(["capped", "warm", "legionella"]);
+const WARNING_STATUSES = new Set(["capped", "warm", "legionella", "car"]);
 
 function renderStatusBanner(latest) {
   const banner = el("statusBanner");
@@ -1148,6 +1151,7 @@ const STATUS_CATEGORY = {
   battery: "battery",
   capped: "warning",
   warm: "warning",
+  car: "warning",
   legionella: "legionella",
   error: "error",
 };

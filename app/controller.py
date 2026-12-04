@@ -130,6 +130,14 @@ class SurplusController:
         # Set by request_legionella_run() to force one cycle now, regardless
         # of the interval or the earliest-start hour. Cleared when it starts.
         self._legionella_force_requested = False
+        # Whether the run in progress was started on demand. A car that
+        # interrupts a manual run re-queues it (it resumes once the charger is
+        # free); a scheduled run is just deferred to the next day instead.
+        self._legionella_run_manual = False
+        # Last heater load actually drawn, kept so the car-charging witness
+        # has a figure to subtract from the household load when there is no
+        # clamp on the charger's feed to ask directly. See _car_charging.
+        self._last_heater_load_w = 0
         # True for exactly the first tick after (re)reading the step from the
         # device: that tick should observe/confirm against current PV
         # conditions instead of blindly nudging the step up or down.
@@ -373,9 +381,11 @@ class SurplusController:
         self._legionella_started_at = None
         self._legionella_target_reached_at = None
         self._legionella_abandoned_date = None
+        self._legionella_run_manual = False
 
     def _abandon_legionella_run(self, now: datetime) -> None:
-        """A forced run hit the max-run cap without reaching the target.
+        """A forced run did not finish - it hit the max-run cap, or a car
+        started charging and took the heater's slot on the fuse.
 
         The interval clock is deliberately NOT reset - the water never got
         hot, so the safeguard is still due - but the day is marked so the run
@@ -384,8 +394,32 @@ class SurplusController:
         self._legionella_started_at = None
         self._legionella_target_reached_at = None
         self._legionella_abandoned_date = now.astimezone().date()
+        self._legionella_run_manual = False
 
-    def _legionella_active(self, askoheat_temp_c: float | None, now: datetime) -> bool:
+    def _car_charging(self, at_wallbox: dict, consumption_kw: float | None) -> bool:
+        """Whether the EV charger is drawing right now.
+
+        The heater must never be stacked on a charging car: on this
+        connection the two together can reach the main fuse. The clamp on the
+        charger's feed answers directly and is believed first; the gate from
+        last tick already carries the charge-pause hysteresis, so a brief
+        pause within a charge is not mistaken for the car leaving. Without a
+        clamp, the household load above the heater is the fallback it has
+        always been.
+        """
+        s = self._settings
+        if at_wallbox.get("online") and at_wallbox.get("total_kw") is not None:
+            if at_wallbox["total_kw"] >= s.wallbox_meter_busy_kw:
+                return True
+            return self._wallbox_poll_suspended
+        if consumption_kw is not None:
+            vehicle_load = consumption_kw - max(self._last_heater_load_w, 0) / 1000
+            return vehicle_load >= s.wallbox_busy_load_kw
+        return self._wallbox_poll_suspended
+
+    def _legionella_active(
+        self, askoheat_temp_c: float | None, now: datetime, car_charging: bool
+    ) -> bool:
         """Whether the safeguard should force heating this tick.
 
         A cycle starts when enabled and the tank has not reached the target
@@ -398,6 +432,13 @@ class SurplusController:
         comes first. A run that times out is retried the next day, so nothing
         heats through the night and no single run runs on indefinitely.
 
+        A charging car vetoes the whole thing: the heater is never stacked on
+        the charger (they share the main fuse). A run interrupted that way
+        counts as not having happened - the interval clock is untouched, so it
+        stays due - and is retried the next day (a manual run resumes as soon
+        as the charger is free). A car already charging simply keeps a cycle
+        from starting.
+
         Side effect: the target reached this tick, by any means - a sunny day
         that got there on its own included - resets the interval clock, so the
         safeguard never fires in a summer the sun already handles.
@@ -407,6 +448,7 @@ class SurplusController:
             self._legionella_started_at = None
             self._legionella_target_reached_at = None
             self._legionella_force_requested = False
+            self._legionella_run_manual = False
             return False
 
         hot = askoheat_temp_c is not None and askoheat_temp_c >= s.legionella_target_c
@@ -423,6 +465,23 @@ class SurplusController:
         # means; this only decides when the next cycle is due.
         if hot:
             self._last_legionella_at = now
+
+        # A charging car has the right of way: never add the heater on top of
+        # it. A run under way is torn down as if it had not happened (the
+        # interval clock is left alone, so it stays due) - a manual run is
+        # re-queued to resume once the charger is free, a scheduled one is
+        # deferred to the next day. A car already charging simply blocks the
+        # start below.
+        if car_charging:
+            if self._legionella_started_at is not None:
+                if self._legionella_run_manual:
+                    self._legionella_started_at = None
+                    self._legionella_target_reached_at = None
+                    self._legionella_run_manual = False
+                    self._legionella_force_requested = True
+                else:
+                    self._abandon_legionella_run(now)
+            return False
 
         # A run already under way keeps forcing until the hold completes or the
         # run hits its time cap, regardless of the interval clock.
@@ -447,7 +506,8 @@ class SurplusController:
             return True
 
         # Not running - decide whether to start one this tick.
-        if self._legionella_force_requested:
+        manual = self._legionella_force_requested
+        if manual:
             # On demand: skip the interval and the earliest-start hour.
             pass
         elif not due:
@@ -459,6 +519,7 @@ class SurplusController:
             return False
 
         self._legionella_force_requested = False
+        self._legionella_run_manual = manual
         self._legionella_started_at = now
         self._legionella_abandoned_date = None
         if hot:
@@ -507,6 +568,19 @@ class SurplusController:
             f"Legionella protection: heating to {s.legionella_target_c:.0f}°C on grid power "
             f"(now {temp}{ago}{cap})",
         )
+
+    def _car_status(self, at_wallbox: dict, heater_load_w: int) -> tuple[str, str]:
+        """Status line while the heater is held off for a charging car."""
+        if heater_load_w < 0:
+            return "error", "Failed to control the AskoHeat - check the connection"
+        kw = at_wallbox.get("total_kw") if at_wallbox.get("online") else None
+        drawing = f" ({kw:.1f}kW)" if kw is not None else ""
+        fuse = (
+            f" to stay under the {self._settings.main_fuse_a:.0f}A main fuse"
+            if self._settings.main_fuse_a > 0
+            else " to keep the two off the same fuse"
+        )
+        return "car", f"Car charging{drawing} - heater held off{fuse}"
 
     def _decide(self, readings, step_before: int) -> tuple[str, str]:
         """decides this tick's step change - "up", "down" or "hold" - along
@@ -744,19 +818,37 @@ class SurplusController:
             logger.exception("Failed to read the AskoHeat temperature")
             askoheat_temp_c = None
 
+        # The clamp meters are read here, BEFORE the heating decision, because
+        # one of them now changes it: a car on the charger vetoes heating, so
+        # the heater is never stacked on it (together they can reach the main
+        # fuse). These are quick local HTTP GETs and the client never raises,
+        # so a meter that is slow or away cannot hold the decision up for more
+        # than its short timeout. Read once and reused for the record below.
+        shelly = self._poll_shelly_meters() or {}
+        at_grid = shelly.get("grid") or {}
+        at_heatpump = shelly.get("heatpump") or {}
+        at_wallbox = shelly.get("wallbox") or {}
+
         now = datetime.now(timezone.utc)
         step_before = self._current_step
         is_initial_hold = self._pending_initial_hold
         blocked_by_temp = False
+        car_charging = self._car_charging(at_wallbox, readings.consumption_kw)
         # The legionella safeguard overrides PV regulation entirely: once the
         # water has been too cold for too long it is driven to the target on
-        # grid power, ignoring surplus, SOC and the start hysteresis. See
-        # _legionella_active (which also resets the clock when the tank is
-        # already hot enough, so this is False the rest of the time).
-        legionella = self._legionella_active(askoheat_temp_c, now)
+        # grid power, ignoring surplus, SOC and the start hysteresis. A
+        # charging car vetoes even that - see _legionella_active, which tears
+        # a running cycle down as "not happened" so it is retried another day.
+        legionella = self._legionella_active(askoheat_temp_c, now, car_charging)
 
         if legionella:
             self._current_step = self._settings.step_max
+            self._pending_initial_hold = False
+        elif car_charging:
+            # A car is drawing: hold the heater off, or switch it off if it
+            # was running, so it is never stacked on the charger. This covers
+            # ordinary PV heating too, not only the forced cycle.
+            self._current_step = self._settings.step_min
             self._pending_initial_hold = False
         else:
             # Battery before water tank, then feed-in regulation - see _decide().
@@ -796,10 +888,14 @@ class SurplusController:
             logger.exception("Failed to control the AskoHeat")
             heater_load_w = -1
 
+        self._last_heater_load_w = max(heater_load_w, 0)
+
         if legionella:
             status, status_text = self._legionella_status(
                 askoheat_temp_c, heater_load_w, now
             )
+        elif car_charging:
+            status, status_text = self._car_status(at_wallbox, heater_load_w)
         else:
             status, status_text = self._describe_status(
                 reason,
@@ -811,21 +907,10 @@ class SurplusController:
                 blocked_by_temp,
             )
 
-        # Dashboard and history only, deliberately after the heating
-        # decision so a slow or unreachable meter can never delay or change
-        # it. Errors are swallowed into the payload.
-        #
-        # Read before the charger, not after it as these two used to be: the
-        # clamp on the charger's feed is what now decides whether the
-        # charger may be read at all, so its value has to be in hand first.
-        shelly = self._poll_shelly_meters() or {}
-        # Each meter fills its own columns, so the three series stay apart
-        # and a query can never pick up the wrong one. A meter that is not
-        # installed, or that did not answer, leaves its columns NULL instead
-        # of writing a zero that would read as "measured nothing".
-        at_grid = shelly.get("grid") or {}
-        at_heatpump = shelly.get("heatpump") or {}
-        at_wallbox = shelly.get("wallbox") or {}
+        # The clamp meters were already read at the top of the tick (the car
+        # gate needs them before the decision); each one fills its own columns
+        # in the record, a meter that is away leaving them NULL rather than a
+        # zero that would read as "measured nothing".
         balcony = self._poll_balcony()
 
         # Dashboard-only, and after the heating decision for the same reason.
