@@ -526,6 +526,10 @@ class Settings:
     legionella_enabled: bool
     legionella_target_c: float
     legionella_interval_days: float
+    # Once the (bottom) sensor reaches the target, the forced cycle is held
+    # there this many minutes before it counts as done: kill is temperature
+    # times time, so a momentary touch is weaker than a sustained hold.
+    legionella_hold_min: float
     legionella_hour_from: int
     legionella_hour_to: int
 
@@ -761,7 +765,8 @@ def load_settings() -> Settings:
         legionella_enabled=os.environ.get("LEGIONELLA_ENABLED", "true").strip().lower()
         not in ("0", "false", "no", "off"),
         legionella_target_c=float(os.environ.get("LEGIONELLA_TARGET_C", "63")),
-        legionella_interval_days=float(os.environ.get("LEGIONELLA_INTERVAL_DAYS", "14")),
+        legionella_interval_days=float(os.environ.get("LEGIONELLA_INTERVAL_DAYS", "7")),
+        legionella_hold_min=float(os.environ.get("LEGIONELLA_HOLD_MIN", "30")),
         legionella_hour_from=int(os.environ.get("LEGIONELLA_HOUR_FROM", "17")),
         legionella_hour_to=int(os.environ.get("LEGIONELLA_HOUR_TO", "20")),
         price_import_chf_per_kwh=float(

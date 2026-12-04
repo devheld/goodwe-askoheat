@@ -113,6 +113,12 @@ class SurplusController:
         # the live reading each tick. None means it has never been that hot
         # in the record, which counts as overdue.
         self._last_legionella_at: datetime | None = None
+        # When the current forced cycle first reached the target, so the
+        # heating is held there for legionella_hold_min before it counts as
+        # done - kill is temperature times time, not a momentary touch. None
+        # whenever no cycle is holding. In-memory only: a restart mid-hold
+        # simply redoes the hold, which is the safe direction.
+        self._legionella_target_reached_at: datetime | None = None
         # True for exactly the first tick after (re)reading the step from the
         # device: that tick should observe/confirm against current PV
         # conditions instead of blindly nudging the step up or down.
@@ -341,29 +347,68 @@ class SurplusController:
     def _legionella_active(self, askoheat_temp_c: float | None, now: datetime) -> bool:
         """Whether the safeguard should force heating this tick.
 
-        True only while enabled, inside the daily window on the local clock,
-        and the tank has not reached the target for longer than the interval.
-        Has one side effect: the target reached this tick - by any means,
-        including a sunny day that got there on its own - resets the clock, so
-        the safeguard never fires in a summer the sun already handles.
+        A cycle runs while enabled, inside the daily window on the local
+        clock, and the tank has not reached the target for longer than the
+        interval. Once the (bottom) sensor reaches the target the cycle does
+        not stop at once: it is held there for legionella_hold_min, because
+        legionella kill is temperature times time, not a momentary touch -
+        and the bottom being the last point to heat, the rest of the tank
+        has already had longer.
 
-        The window doubles as the safety timeout: outside it this is always
-        False, so a cycle that never reaches the target simply stops at
-        legionella_hour_to and is retried the next day - nothing heats
-        through the night.
+        Side effect: the target reached this tick, by any means - a sunny day
+        that got there on its own included - resets the interval clock, so the
+        safeguard never fires in a summer the sun already handles. The daily
+        window doubles as the safety timeout: outside it this is always False,
+        so a cycle that never completes simply stops at legionella_hour_to and
+        is retried the next day - nothing heats through the night.
         """
         s = self._settings
         if not s.legionella_enabled:
+            self._legionella_target_reached_at = None
             return False
-        if askoheat_temp_c is not None and askoheat_temp_c >= s.legionella_target_c:
-            self._last_legionella_at = now
-            return False
+
         local_hour = now.astimezone().hour
-        if not (s.legionella_hour_from <= local_hour < s.legionella_hour_to):
+        in_window = s.legionella_hour_from <= local_hour < s.legionella_hour_to
+        hot = askoheat_temp_c is not None and askoheat_temp_c >= s.legionella_target_c
+
+        # Whether a cycle is due, read from the clock as it stands BEFORE this
+        # tick resets it - otherwise a tick that reaches the target would mark
+        # the cycle done and, being still hot the next tick, keep starting
+        # fresh holds forever.
+        due = (
+            self._last_legionella_at is None
+            or now - self._last_legionella_at >= timedelta(days=s.legionella_interval_days)
+        )
+        # The interval clock resets whenever the tank is at target, by any
+        # means; this only decides when the next cycle is due.
+        if hot:
+            self._last_legionella_at = now
+
+        if not in_window:
+            # Nothing is forced outside the window; abandon any unfinished
+            # hold so the next day starts fresh.
+            self._legionella_target_reached_at = None
             return False
-        if self._last_legionella_at is None:
+
+        # A hold already under way keeps forcing until the tank has stayed at
+        # target long enough, regardless of the interval clock.
+        if self._legionella_target_reached_at is not None:
+            if now - self._legionella_target_reached_at >= timedelta(minutes=s.legionella_hold_min):
+                self._legionella_target_reached_at = None
+                return False
             return True
-        return now - self._last_legionella_at >= timedelta(days=s.legionella_interval_days)
+
+        if not due:
+            # Already satisfied (recently hot, sun included) - nothing to do.
+            return False
+
+        # Due. If the target is already met, begin the hold (or finish at once
+        # when no hold time is configured); otherwise heat up towards it.
+        if hot:
+            if s.legionella_hold_min <= 0:
+                return False
+            self._legionella_target_reached_at = now
+        return True
 
     def _legionella_status(
         self, askoheat_temp_c: float | None, heater_load_w: int, now: datetime
@@ -373,6 +418,16 @@ class SurplusController:
             return "error", "Failed to control the AskoHeat - check the connection"
         s = self._settings
         temp = f"{askoheat_temp_c:.0f}°C" if askoheat_temp_c is not None else "?"
+
+        # Holding at target: say how far through the hold we are.
+        if self._legionella_target_reached_at is not None:
+            held = int((now - self._legionella_target_reached_at).total_seconds() // 60)
+            return (
+                "legionella",
+                f"Legionella protection: holding ≥{s.legionella_target_c:.0f}°C "
+                f"(now {temp}, {held}/{s.legionella_hold_min:.0f} min)",
+            )
+
         if self._last_legionella_at is not None:
             ago = f", last reached {(now - self._last_legionella_at).days} days ago"
         else:
@@ -380,13 +435,13 @@ class SurplusController:
         if heater_load_w < self.MIN_ACTIVE_LOAD_W:
             return (
                 "legionella",
-                f"Legionella protection: step {self._settings.step_max} commanded but "
+                f"Legionella protection: step {s.step_max} commanded but "
                 f"AskoHeat not heating ({temp}) - may be at its limit below the "
                 f"{s.legionella_target_c:.0f}°C target",
             )
         return (
             "legionella",
-            f"Legionella protection: forcing {s.legionella_target_c:.0f}°C on grid power "
+            f"Legionella protection: heating to {s.legionella_target_c:.0f}°C on grid power "
             f"(now {temp}{ago}), until {s.legionella_hour_to:02d}:00 at the latest",
         )
 

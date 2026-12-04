@@ -73,11 +73,14 @@ while a running one is left to the AskoHeat's own ~65°C cutoff.
 Because the loop only ever heats from PV surplus, a dark fortnight can leave
 the water sitting below the temperature that keeps legionella down. When the
 tank has not reached `LEGIONELLA_TARGET_C` (63°C) for
-`LEGIONELLA_INTERVAL_DAYS` (14), a heating cycle is forced from the grid
+`LEGIONELLA_INTERVAL_DAYS` (7), a heating cycle is forced from the grid
 between `LEGIONELLA_HOUR_FROM` and `LEGIONELLA_HOUR_TO` (17:00–20:00 local) -
-ignoring surplus, SOC and the start hysteresis. The window is also the safety
-timeout: forcing stops at its end whether or not the target was reached, and
-retries the next day, so nothing heats through the night.
+ignoring surplus, SOC and the start hysteresis. Once the sensor reaches the
+target the cycle holds there for `LEGIONELLA_HOLD_MIN` (30) minutes before it
+counts as done, since legionella kill is temperature times time rather than a
+momentary touch. The window is also the safety timeout: forcing stops at its
+end whether or not the hold completed, and retries the next day, so nothing
+heats through the night.
 
 The target sits below the device's ~65°C cutoff on purpose. The AskoHeat
 sensor is at the bottom of the tank, the coldest point, so 63°C there means
