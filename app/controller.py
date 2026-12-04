@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from .askoheat_client import AskoHeatController
 from .config import Settings
@@ -113,12 +113,23 @@ class SurplusController:
         # the live reading each tick. None means it has never been that hot
         # in the record, which counts as overdue.
         self._last_legionella_at: datetime | None = None
+        # When the current forced cycle began, so it can be stopped after
+        # legionella_max_run_min rather than at a fixed clock time. None
+        # whenever no cycle is running. In-memory only: a restart mid-run
+        # simply starts the run again, which is the safe direction.
+        self._legionella_started_at: datetime | None = None
         # When the current forced cycle first reached the target, so the
         # heating is held there for legionella_hold_min before it counts as
         # done - kill is temperature times time, not a momentary touch. None
-        # whenever no cycle is holding. In-memory only: a restart mid-hold
-        # simply redoes the hold, which is the safe direction.
+        # whenever no cycle is holding.
         self._legionella_target_reached_at: datetime | None = None
+        # The local date a scheduled run gave up on (hit the max-run cap
+        # without reaching the target), so it is not restarted the same
+        # evening - it stays due and is tried again the next day.
+        self._legionella_abandoned_date: date | None = None
+        # Set by request_legionella_run() to force one cycle now, regardless
+        # of the interval or the earliest-start hour. Cleared when it starts.
+        self._legionella_force_requested = False
         # True for exactly the first tick after (re)reading the step from the
         # device: that tick should observe/confirm against current PV
         # conditions instead of blindly nudging the step up or down.
@@ -335,46 +346,75 @@ class SurplusController:
             except ValueError:
                 self._last_legionella_at = None
         logger.info(
-            "Legionella safeguard on: target %.0f°C every %.0f days, %02d:00-%02d:00 "
-            "local; tank last at target: %s",
+            "Legionella safeguard on: target %.0f°C every %.0f days, from %02d:00 "
+            "local, hold %.0f min, up to %.0f min per run; tank last at target: %s",
             self._settings.legionella_target_c,
             self._settings.legionella_interval_days,
             self._settings.legionella_hour_from,
-            self._settings.legionella_hour_to,
+            self._settings.legionella_hold_min,
+            self._settings.legionella_max_run_min,
             self._last_legionella_at.isoformat() if self._last_legionella_at else "never",
         )
+
+    def request_legionella_run(self) -> bool:
+        """Ask for one forced cycle to start on the next tick, ignoring the
+        interval and the earliest-start hour (but not the hold or the max-run
+        cap). Returns False when the safeguard is disabled, so nothing would
+        pick the request up.
+        """
+        if not self._settings.legionella_enabled:
+            return False
+        self._legionella_force_requested = True
+        return True
+
+    def _end_legionella_run(self, now: datetime) -> None:
+        """A forced run finished - the tank held at target long enough."""
+        self._last_legionella_at = now
+        self._legionella_started_at = None
+        self._legionella_target_reached_at = None
+        self._legionella_abandoned_date = None
+
+    def _abandon_legionella_run(self, now: datetime) -> None:
+        """A forced run hit the max-run cap without reaching the target.
+
+        The interval clock is deliberately NOT reset - the water never got
+        hot, so the safeguard is still due - but the day is marked so the run
+        is retried tomorrow rather than restarted this same evening.
+        """
+        self._legionella_started_at = None
+        self._legionella_target_reached_at = None
+        self._legionella_abandoned_date = now.astimezone().date()
 
     def _legionella_active(self, askoheat_temp_c: float | None, now: datetime) -> bool:
         """Whether the safeguard should force heating this tick.
 
-        A cycle runs while enabled, inside the daily window on the local
-        clock, and the tank has not reached the target for longer than the
-        interval. Once the (bottom) sensor reaches the target the cycle does
-        not stop at once: it is held there for legionella_hold_min, because
-        legionella kill is temperature times time, not a momentary touch -
-        and the bottom being the last point to heat, the rest of the tank
-        has already had longer.
+        A cycle starts when enabled and the tank has not reached the target
+        for longer than the interval - or on demand (request_legionella_run).
+        A scheduled cycle starts no earlier than legionella_hour_from and at
+        most once a day; a manual one ignores both. Once started, a run keeps
+        forcing until the (bottom) sensor reaches the target and has been held
+        there for legionella_hold_min - kill is temperature times time, not a
+        momentary touch - or until legionella_max_run_min has passed, whichever
+        comes first. A run that times out is retried the next day, so nothing
+        heats through the night and no single run runs on indefinitely.
 
         Side effect: the target reached this tick, by any means - a sunny day
         that got there on its own included - resets the interval clock, so the
-        safeguard never fires in a summer the sun already handles. The daily
-        window doubles as the safety timeout: outside it this is always False,
-        so a cycle that never completes simply stops at legionella_hour_to and
-        is retried the next day - nothing heats through the night.
+        safeguard never fires in a summer the sun already handles.
         """
         s = self._settings
         if not s.legionella_enabled:
+            self._legionella_started_at = None
             self._legionella_target_reached_at = None
+            self._legionella_force_requested = False
             return False
 
-        local_hour = now.astimezone().hour
-        in_window = s.legionella_hour_from <= local_hour < s.legionella_hour_to
         hot = askoheat_temp_c is not None and askoheat_temp_c >= s.legionella_target_c
 
         # Whether a cycle is due, read from the clock as it stands BEFORE this
         # tick resets it - otherwise a tick that reaches the target would mark
         # the cycle done and, being still hot the next tick, keep starting
-        # fresh holds forever.
+        # fresh runs forever.
         due = (
             self._last_legionella_at is None
             or now - self._last_legionella_at >= timedelta(days=s.legionella_interval_days)
@@ -384,28 +424,46 @@ class SurplusController:
         if hot:
             self._last_legionella_at = now
 
-        if not in_window:
-            # Nothing is forced outside the window; abandon any unfinished
-            # hold so the next day starts fresh.
-            self._legionella_target_reached_at = None
-            return False
-
-        # A hold already under way keeps forcing until the tank has stayed at
-        # target long enough, regardless of the interval clock.
-        if self._legionella_target_reached_at is not None:
-            if now - self._legionella_target_reached_at >= timedelta(minutes=s.legionella_hold_min):
-                self._legionella_target_reached_at = None
+        # A run already under way keeps forcing until the hold completes or the
+        # run hits its time cap, regardless of the interval clock.
+        if self._legionella_started_at is not None:
+            if self._legionella_target_reached_at is not None:
+                if now - self._legionella_target_reached_at >= timedelta(
+                    minutes=s.legionella_hold_min
+                ):
+                    self._end_legionella_run(now)
+                    return False
+                return True
+            if hot:
+                # Reached target: begin the hold, or finish at once when none.
+                if s.legionella_hold_min <= 0:
+                    self._end_legionella_run(now)
+                    return False
+                self._legionella_target_reached_at = now
+                return True
+            if now - self._legionella_started_at >= timedelta(minutes=s.legionella_max_run_min):
+                self._abandon_legionella_run(now)
                 return False
             return True
 
-        if not due:
-            # Already satisfied (recently hot, sun included) - nothing to do.
+        # Not running - decide whether to start one this tick.
+        if self._legionella_force_requested:
+            # On demand: skip the interval and the earliest-start hour.
+            pass
+        elif not due:
+            return False
+        elif self._legionella_abandoned_date == now.astimezone().date():
+            # Already tried and gave up today; wait for tomorrow.
+            return False
+        elif now.astimezone().hour < s.legionella_hour_from:
             return False
 
-        # Due. If the target is already met, begin the hold (or finish at once
-        # when no hold time is configured); otherwise heat up towards it.
+        self._legionella_force_requested = False
+        self._legionella_started_at = now
+        self._legionella_abandoned_date = None
         if hot:
             if s.legionella_hold_min <= 0:
+                self._end_legionella_run(now)
                 return False
             self._legionella_target_reached_at = now
         return True
@@ -439,10 +497,15 @@ class SurplusController:
                 f"AskoHeat not heating ({temp}) - may be at its limit below the "
                 f"{s.legionella_target_c:.0f}°C target",
             )
+        if self._legionella_started_at is not None:
+            elapsed = int((now - self._legionella_started_at).total_seconds() // 60)
+            cap = f", {elapsed}/{s.legionella_max_run_min:.0f} min"
+        else:
+            cap = ""
         return (
             "legionella",
             f"Legionella protection: heating to {s.legionella_target_c:.0f}°C on grid power "
-            f"(now {temp}{ago}), until {s.legionella_hour_to:02d}:00 at the latest",
+            f"(now {temp}{ago}{cap})",
         )
 
     def _decide(self, readings, step_before: int) -> tuple[str, str]:

@@ -511,12 +511,16 @@ class Settings:
     # forced from the grid inside a daily window - ignoring PV, the battery
     # and the start hysteresis, which is the whole point.
     #
-    # The window (legionella_hour_from..to, local clock) is also the safety
-    # timeout: forcing stops at the end of it whether or not the target was
-    # reached, and is retried the next day, so nothing heats through the
-    # night. It is late afternoon because the heat pump pre-heats the tank
-    # to ~55C before it, so the forced cycle tops up a warm tank rather than
-    # heating cold water purely on grid.
+    # A scheduled cycle starts no earlier than legionella_hour_from (local
+    # clock) - late afternoon, because the heat pump pre-heats the tank to
+    # ~55C before it, so the forced cycle tops up a warm tank rather than
+    # heating cold water purely on grid. It is not pinned to a clock at the
+    # far end: a run stops once the target has been held, or after
+    # legionella_max_run_min at the latest, and a run that times out that way
+    # is retried the next day rather than the same evening - so nothing
+    # heats through the night and no single run drags on. A manual run (see
+    # SurplusController.request_legionella_run) ignores the interval and the
+    # earliest-start hour but obeys the same hold and the same cap.
     #
     # The target sits below the AskoHeat's own ~65C cutoff on purpose: the
     # sensor is at the bottom of the tank, the coldest point, so 63C there
@@ -531,7 +535,13 @@ class Settings:
     # times time, so a momentary touch is weaker than a sustained hold.
     legionella_hold_min: float
     legionella_hour_from: int
-    legionella_hour_to: int
+    # Safety cap on a single forced run, in minutes, replacing a fixed
+    # end-of-window clock: a run that has not finished the hold by then is
+    # abandoned and retried the next day. From the ~55C the heat pump leaves
+    # the tank at, reaching 63C and holding it fits comfortably inside an
+    # hour; the cap only catches a run that is getting nowhere (device at its
+    # limit below target, say) so it cannot heat on grid indefinitely.
+    legionella_max_run_min: float
 
     # Tariff in CHF per kWh. Display only - the control loop never reads
     # these, it regulates on power, not on price.
@@ -768,7 +778,7 @@ def load_settings() -> Settings:
         legionella_interval_days=float(os.environ.get("LEGIONELLA_INTERVAL_DAYS", "7")),
         legionella_hold_min=float(os.environ.get("LEGIONELLA_HOLD_MIN", "30")),
         legionella_hour_from=int(os.environ.get("LEGIONELLA_HOUR_FROM", "17")),
-        legionella_hour_to=int(os.environ.get("LEGIONELLA_HOUR_TO", "20")),
+        legionella_max_run_min=float(os.environ.get("LEGIONELLA_MAX_RUN_MIN", "60")),
         price_import_chf_per_kwh=float(
             os.environ.get("PRICE_IMPORT_CHF_PER_KWH", "0.25")
         ),

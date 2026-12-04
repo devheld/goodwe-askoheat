@@ -73,19 +73,21 @@ while a running one is left to the AskoHeat's own ~65°C cutoff.
 Because the loop only ever heats from PV surplus, a dark fortnight can leave
 the water sitting below the temperature that keeps legionella down. When the
 tank has not reached `LEGIONELLA_TARGET_C` (63°C) for
-`LEGIONELLA_INTERVAL_DAYS` (7), a heating cycle is forced from the grid
-between `LEGIONELLA_HOUR_FROM` and `LEGIONELLA_HOUR_TO` (17:00–20:00 local) -
-ignoring surplus, SOC and the start hysteresis. Once the sensor reaches the
-target the cycle holds there for `LEGIONELLA_HOLD_MIN` (30) minutes before it
-counts as done, since legionella kill is temperature times time rather than a
-momentary touch. The window is also the safety timeout: forcing stops at its
-end whether or not the hold completed, and retries the next day, so nothing
-heats through the night.
+`LEGIONELLA_INTERVAL_DAYS` (7), a heating cycle is forced from the grid -
+ignoring surplus, SOC and the start hysteresis. A scheduled cycle starts no
+earlier than `LEGIONELLA_HOUR_FROM` (17:00 local) and at most once a day;
+`POST /api/legionella/run` forces one immediately regardless of the interval
+or the hour. Once the sensor reaches the target the cycle holds there for
+`LEGIONELLA_HOLD_MIN` (30) minutes before it counts as done, since legionella
+kill is temperature times time rather than a momentary touch. A run stops
+after `LEGIONELLA_MAX_RUN_MIN` (60) minutes at the latest whether or not the
+hold completed; a run that times out is retried the next day, so nothing
+heats through the night and no single run drags on.
 
 The target sits below the device's ~65°C cutoff on purpose. The AskoHeat
 sensor is at the bottom of the tank, the coldest point, so 63°C there means
 the top is hotter still; aiming at 65°C would run against the thermostat and
-never stop. The window is late afternoon because the heat pump pre-heats the
+never stop. The start is late afternoon because the heat pump pre-heats the
 tank to ~55°C before it, so the forced cycle only tops up a warm tank rather
 than heating cold water purely on grid. The interval clock resets whenever
 the tank reaches the target by *any* means, so a sunny summer never triggers

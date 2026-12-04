@@ -333,6 +333,20 @@ async def widget_script(name: str, request: Request) -> Response:
     )
 
 
+@app.post("/api/legionella/run")
+async def legionella_run() -> dict:
+    """Force one legionella cycle to start now, regardless of the interval or
+    the time of day - a deliberate "heat the tank through once" button. It
+    still holds at the target and still stops at the max-run cap; it only
+    skips the waiting.
+    """
+    if controller is None:
+        raise HTTPException(status_code=503, detail="No data received yet")
+    if not controller.request_legionella_run():
+        raise HTTPException(status_code=409, detail="Legionella safeguard is disabled")
+    return {"ok": True}
+
+
 @app.get("/api/history")
 async def history(hours: int = Query(24, ge=1, le=24 * 30)) -> dict:
     assert store is not None
