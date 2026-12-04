@@ -388,6 +388,21 @@ class HistoryStore:
             row = conn.execute("SELECT MIN(timestamp) AS t FROM readings").fetchone()
         return row["t"] if row and row["t"] else None
 
+    def last_temp_at_or_above(self, threshold: float) -> str | None:
+        """The most recent sample where the tank reached `threshold` degrees.
+
+        Used by the legionella safeguard to know when the water was last hot
+        enough, so a forced cycle only runs once it has been too long. Rows
+        with a NULL temperature (sensor away) are skipped by the comparison,
+        which is what we want: a gap is not evidence the tank was hot.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(timestamp) AS t FROM readings WHERE askoheat_temp_c >= ?",
+                (threshold,),
+            ).fetchone()
+        return row["t"] if row and row["t"] else None
+
     def history(self, hours: int) -> list[dict]:
         since_iso = datetime.fromtimestamp(
             datetime.now(timezone.utc).timestamp() - hours * 3600, tz=timezone.utc

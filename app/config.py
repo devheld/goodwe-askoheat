@@ -504,6 +504,31 @@ class Settings:
     # smaller margin would overshoot into grid import.
     surplus_step_margin_kw: float
 
+    # Legionella safeguard. The control loop heats the tank only from PV
+    # surplus, so across a dark fortnight the water can sit below the
+    # temperature that keeps legionella down. When the tank has not reached
+    # legionella_target_c for legionella_interval_days, a heating cycle is
+    # forced from the grid inside a daily window - ignoring PV, the battery
+    # and the start hysteresis, which is the whole point.
+    #
+    # The window (legionella_hour_from..to, local clock) is also the safety
+    # timeout: forcing stops at the end of it whether or not the target was
+    # reached, and is retried the next day, so nothing heats through the
+    # night. It is late afternoon because the heat pump pre-heats the tank
+    # to ~55C before it, so the forced cycle tops up a warm tank rather than
+    # heating cold water purely on grid.
+    #
+    # The target sits below the AskoHeat's own ~65C cutoff on purpose: the
+    # sensor is at the bottom of the tank, the coldest point, so 63C there
+    # means the top is hotter still, and aiming at 65 would run against the
+    # thermostat and never stop. The clock resets whenever the tank reaches
+    # the target by ANY means, so a sunny summer never triggers this.
+    legionella_enabled: bool
+    legionella_target_c: float
+    legionella_interval_days: float
+    legionella_hour_from: int
+    legionella_hour_to: int
+
     # Tariff in CHF per kWh. Display only - the control loop never reads
     # these, it regulates on power, not on price.
     price_import_chf_per_kwh: float
@@ -733,6 +758,12 @@ def load_settings() -> Settings:
             os.environ.get("BATTERY_KEEP_HEATING_SOC_PCT", "90")
         ),
         surplus_step_margin_kw=float(os.environ.get("SURPLUS_STEP_MARGIN_KW", "0.6")),
+        legionella_enabled=os.environ.get("LEGIONELLA_ENABLED", "true").strip().lower()
+        not in ("0", "false", "no", "off"),
+        legionella_target_c=float(os.environ.get("LEGIONELLA_TARGET_C", "63")),
+        legionella_interval_days=float(os.environ.get("LEGIONELLA_INTERVAL_DAYS", "14")),
+        legionella_hour_from=int(os.environ.get("LEGIONELLA_HOUR_FROM", "17")),
+        legionella_hour_to=int(os.environ.get("LEGIONELLA_HOUR_TO", "20")),
         price_import_chf_per_kwh=float(
             os.environ.get("PRICE_IMPORT_CHF_PER_KWH", "0.25")
         ),

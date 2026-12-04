@@ -188,7 +188,10 @@ function renderTiles(containerId, defs, latest) {
       valueText = latest.step === null || latest.step === undefined
         ? "-"
         : `${latest.step}${def.unit}`;
-      if (latest.status === "battery") {
+      if (latest.status === "legionella") {
+        sub = "Legionella protection (grid)";
+        subClass = "sub warning";
+      } else if (latest.status === "battery") {
         sub = "Battery has priority";
       } else if (latest.status === "capped") {
         sub = "Not heating (temperature limit)";
@@ -485,7 +488,7 @@ function renderWallbox(wb, tariff, meter) {
 // "good"/green accent).
 const GOOD_STATUSES = new Set(["increasing", "max", "balanced"]);
 // Status codes that need attention (shown with the "warning"/amber accent).
-const WARNING_STATUSES = new Set(["capped", "warm"]);
+const WARNING_STATUSES = new Set(["capped", "warm", "legionella"]);
 
 function renderStatusBanner(latest) {
   const banner = el("statusBanner");
@@ -1145,12 +1148,14 @@ const STATUS_CATEGORY = {
   battery: "battery",
   capped: "warning",
   warm: "warning",
+  legionella: "legionella",
   error: "error",
 };
 const STATUS_CATEGORY_COLOR = {
   good: "--success",
   battery: "--series-soc",
   warning: "--status-warning",
+  legionella: "--series-wallbox",
   error: "--status-error",
   neutral: "--baseline",
 };
@@ -1158,6 +1163,7 @@ const STATUS_LEGEND_DEFS = [
   { name: "Heating from surplus", color: STATUS_CATEGORY_COLOR.good },
   { name: "Charging battery (priority)", color: STATUS_CATEGORY_COLOR.battery },
   { name: "Blocked / not heating", color: STATUS_CATEGORY_COLOR.warning },
+  { name: "Legionella protection (grid)", color: STATUS_CATEGORY_COLOR.legionella },
   { name: "Control error", color: STATUS_CATEGORY_COLOR.error },
   { name: "Idle / no surplus", color: STATUS_CATEGORY_COLOR.neutral },
 ];

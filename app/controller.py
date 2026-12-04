@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .askoheat_client import AskoHeatController
 from .config import Settings
@@ -106,6 +106,13 @@ class SurplusController:
         # kilowatts either way, so the loss is only shown as a mean.
         self._conversion: deque[tuple[float, float, float]] = deque()
         self._stop_event = threading.Event()
+        # Legionella safeguard - see Settings.legionella_* and
+        # _legionella_active. When the tank last reached the target
+        # temperature, seeded from the record at startup so a restart does
+        # not forget a cycle that already happened, then kept current from
+        # the live reading each tick. None means it has never been that hot
+        # in the record, which counts as overdue.
+        self._last_legionella_at: datetime | None = None
         # True for exactly the first tick after (re)reading the step from the
         # device: that tick should observe/confirm against current PV
         # conditions instead of blindly nudging the step up or down.
@@ -132,6 +139,7 @@ class SurplusController:
         self._connect_once("GoodWe inverter", self._reader.connect)
         self._connect_once("AskoHeat", self._askoheat.connect)
         self._current_step = self._read_initial_step()
+        self._seed_legionella_state()
         self._pending_initial_hold = True
         try:
             while not self._stop_event.is_set():
@@ -308,6 +316,79 @@ class SurplusController:
         if heating:
             return self._settings.battery_keep_heating_soc_pct
         return self._settings.battery_full_soc_pct
+
+    def _seed_legionella_state(self) -> None:
+        """Read when the tank was last at the legionella target, so a restart
+        continues the interval clock instead of resetting it to now."""
+        if not self._settings.legionella_enabled:
+            return
+        last = self._store.last_temp_at_or_above(self._settings.legionella_target_c)
+        if last:
+            try:
+                self._last_legionella_at = datetime.fromisoformat(last)
+            except ValueError:
+                self._last_legionella_at = None
+        logger.info(
+            "Legionella safeguard on: target %.0f°C every %.0f days, %02d:00-%02d:00 "
+            "local; tank last at target: %s",
+            self._settings.legionella_target_c,
+            self._settings.legionella_interval_days,
+            self._settings.legionella_hour_from,
+            self._settings.legionella_hour_to,
+            self._last_legionella_at.isoformat() if self._last_legionella_at else "never",
+        )
+
+    def _legionella_active(self, askoheat_temp_c: float | None, now: datetime) -> bool:
+        """Whether the safeguard should force heating this tick.
+
+        True only while enabled, inside the daily window on the local clock,
+        and the tank has not reached the target for longer than the interval.
+        Has one side effect: the target reached this tick - by any means,
+        including a sunny day that got there on its own - resets the clock, so
+        the safeguard never fires in a summer the sun already handles.
+
+        The window doubles as the safety timeout: outside it this is always
+        False, so a cycle that never reaches the target simply stops at
+        legionella_hour_to and is retried the next day - nothing heats
+        through the night.
+        """
+        s = self._settings
+        if not s.legionella_enabled:
+            return False
+        if askoheat_temp_c is not None and askoheat_temp_c >= s.legionella_target_c:
+            self._last_legionella_at = now
+            return False
+        local_hour = now.astimezone().hour
+        if not (s.legionella_hour_from <= local_hour < s.legionella_hour_to):
+            return False
+        if self._last_legionella_at is None:
+            return True
+        return now - self._last_legionella_at >= timedelta(days=s.legionella_interval_days)
+
+    def _legionella_status(
+        self, askoheat_temp_c: float | None, heater_load_w: int, now: datetime
+    ) -> tuple[str, str]:
+        """Status line for a forced legionella cycle."""
+        if heater_load_w < 0:
+            return "error", "Failed to control the AskoHeat - check the connection"
+        s = self._settings
+        temp = f"{askoheat_temp_c:.0f}°C" if askoheat_temp_c is not None else "?"
+        if self._last_legionella_at is not None:
+            ago = f", last reached {(now - self._last_legionella_at).days} days ago"
+        else:
+            ago = ", never reached in the record"
+        if heater_load_w < self.MIN_ACTIVE_LOAD_W:
+            return (
+                "legionella",
+                f"Legionella protection: step {self._settings.step_max} commanded but "
+                f"AskoHeat not heating ({temp}) - may be at its limit below the "
+                f"{s.legionella_target_c:.0f}°C target",
+            )
+        return (
+            "legionella",
+            f"Legionella protection: forcing {s.legionella_target_c:.0f}°C on grid power "
+            f"(now {temp}{ago}), until {s.legionella_hour_to:02d}:00 at the latest",
+        )
 
     def _decide(self, readings, step_before: int) -> tuple[str, str]:
         """decides this tick's step change - "up", "down" or "hold" - along
@@ -545,36 +626,51 @@ class SurplusController:
             logger.exception("Failed to read the AskoHeat temperature")
             askoheat_temp_c = None
 
+        now = datetime.now(timezone.utc)
         step_before = self._current_step
         is_initial_hold = self._pending_initial_hold
         blocked_by_temp = False
-        # Battery before water tank, then feed-in regulation - see _decide().
-        action, reason = self._decide(readings, step_before)
+        # The legionella safeguard overrides PV regulation entirely: once the
+        # water has been too cold for too long it is driven to the target on
+        # grid power, ignoring surplus, SOC and the start hysteresis. See
+        # _legionella_active (which also resets the clock when the tank is
+        # already hot enough, so this is False the rest of the time).
+        legionella = self._legionella_active(askoheat_temp_c, now)
 
-        if is_initial_hold:
-            # First tick after (re)reading the step from the device: hold it
-            # and just observe this cycle's conditions instead of blindly
-            # nudging it up or down - see _describe_status's "holding" case.
+        if legionella:
+            self._current_step = self._settings.step_max
             self._pending_initial_hold = False
-        elif action == "up":
-            # Hysteresis: only START a new heating cycle (step 0 -> >0) while
-            # the tank is at or below heating_start_max_temp_c. Once heating
-            # is already running (step > 0), keep adjusting it normally and
-            # let the device's own (higher) temperature limit stop it - see
-            # the "capped" status above. Without this, heating would start
-            # and stop repeatedly right at the device's cutoff temperature.
-            starting_new_cycle = step_before == self._settings.step_min
-            if (
-                starting_new_cycle
-                and askoheat_temp_c is not None
-                and askoheat_temp_c > self._settings.heating_start_max_temp_c
-            ):
-                blocked_by_temp = True
-            else:
-                self._current_step = min(self._current_step + 1, self._settings.step_max)
-        elif action == "down":
-            self._current_step = max(self._current_step - 1, self._settings.step_min)
-        # action == "hold": leave the step where it is (see _decide's dead band)
+        else:
+            # Battery before water tank, then feed-in regulation - see _decide().
+            action, reason = self._decide(readings, step_before)
+
+            if is_initial_hold:
+                # First tick after (re)reading the step from the device: hold
+                # it and just observe this cycle's conditions instead of
+                # blindly nudging it up or down - see the "holding" case.
+                self._pending_initial_hold = False
+            elif action == "up":
+                # Hysteresis: only START a new heating cycle (step 0 -> >0)
+                # while the tank is at or below heating_start_max_temp_c. Once
+                # heating is already running (step > 0), keep adjusting it
+                # normally and let the device's own (higher) temperature limit
+                # stop it - see the "capped" status above. Without this,
+                # heating would start and stop repeatedly right at the
+                # device's cutoff temperature.
+                starting_new_cycle = step_before == self._settings.step_min
+                if (
+                    starting_new_cycle
+                    and askoheat_temp_c is not None
+                    and askoheat_temp_c > self._settings.heating_start_max_temp_c
+                ):
+                    blocked_by_temp = True
+                else:
+                    self._current_step = min(
+                        self._current_step + 1, self._settings.step_max
+                    )
+            elif action == "down":
+                self._current_step = max(self._current_step - 1, self._settings.step_min)
+            # action == "hold": leave the step (see _decide's dead band)
 
         try:
             heater_load_w = self._askoheat.set_step(self._current_step)
@@ -582,15 +678,20 @@ class SurplusController:
             logger.exception("Failed to control the AskoHeat")
             heater_load_w = -1
 
-        status, status_text = self._describe_status(
-            reason,
-            readings,
-            step_before,
-            heater_load_w,
-            askoheat_temp_c,
-            is_initial_hold,
-            blocked_by_temp,
-        )
+        if legionella:
+            status, status_text = self._legionella_status(
+                askoheat_temp_c, heater_load_w, now
+            )
+        else:
+            status, status_text = self._describe_status(
+                reason,
+                readings,
+                step_before,
+                heater_load_w,
+                askoheat_temp_c,
+                is_initial_hold,
+                blocked_by_temp,
+            )
 
         # Dashboard and history only, deliberately after the heating
         # decision so a slow or unreachable meter can never delay or change
@@ -620,7 +721,7 @@ class SurplusController:
             at_wallbox.get("total_kw") if at_wallbox.get("online") else None,
         )
 
-        timestamp = datetime.now(timezone.utc).isoformat()
+        timestamp = now.isoformat()
         reading = Reading(
             timestamp=timestamp,
             pv_kw=readings.pv_kw,
